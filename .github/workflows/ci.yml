@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: berth
+          POSTGRES_PASSWORD: berth
+          POSTGRES_DB: berth_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U berth"
+          --health-interval 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 3s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://berth:berth@localhost:5432/berth_test
+      TEST_REDIS_ADDR: localhost:6379
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: make lint
+      - run: go mod verify
+      - run: go test -race -coverpkg=./internal/... -coverprofile=coverage.out ./...
+      - run: go tool cover -func=coverage.out | tail -1
+
+  configuration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Alertes Prometheus
+        run: |
+          docker run --rm -v "$PWD/monitoring:/w" -w /w --entrypoint promtool prom/prometheus:v3.5.0 check config prometheus.yml
+          docker run --rm -v "$PWD/monitoring:/w" -w /w --entrypoint promtool prom/prometheus:v3.5.0 test rules alerts_test.yml
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.12"
+      - name: Terraform
+        working-directory: infra/terraform
+        run: |
+          terraform fmt -check
+          terraform init -backend=false
+          terraform validate
+
+  # Suit le README : tout le projet avec Docker Compose, puis un test de charge.
+  compose:
+    runs-on: ubuntu-latest
+    needs: tests
+    steps:
+      - uses: actions/checkout@v5
+      - name: Démarrage
+        run: |
+          cp .env.example .env
+          echo "RATE_PER_SECOND=0" >> .env   # le test de charge dépasse la limite normale
+          docker compose up --build -d
+          timeout 90 bash -c 'until curl -fsS localhost:9090/readyz; do sleep 2; done'
+      - name: Réservation avec le client
+        run: |
+          client() { docker compose exec -T -e BERTH_TOKEN=change-moi-aussi-svp server /berthctl "$@"; }
+          client berths
+          client reserve -name "Étoile du Nord" -length 180 -draft 9
+          client free -berth 4 -days 2
+      - name: Supervision
+        run: |
+          timeout 60 bash -c 'until curl -fsS localhost:9091/api/v1/targets | grep "\"health\":\"up\""; do sleep 3; done'
+          timeout 90 bash -c 'until curl -fsS localhost:3000/api/health; do sleep 3; done'
+      - name: Test de charge k6
+        run: |
+          docker run --rm --network host -v "$PWD:/w" -w /w grafana/k6:1.3.0 \
+            run --quiet -e BERTH_TOKEN=change-moi-aussi-svp loadtest/reserve.js
+      - if: failure()
+        run: docker compose logs --tail 80
+
+  # Vrai cluster Kubernetes jetable : déploiement, appel, puis retour arrière.
+  kubernetes:
+    runs-on: ubuntu-latest
+    needs: tests
+    steps:
+      - uses: actions/checkout@v5
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: berth
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.12"
+          terraform_wrapper: false
+      - name: Espace de noms et secrets avec Terraform
+        working-directory: infra/terraform
+        run: |
+          terraform init
+          terraform apply -auto-approve -var context=kind-berth
+      - name: Déploiement
+        run: |
+          docker build -t berth-service:ci .
+          kind load docker-image berth-service:ci --name berth
+          kubectl -n berth-service apply -f k8s/postgres.yaml -f k8s/redis.yaml
+          kubectl -n berth-service rollout status statefulset/postgres --timeout=180s
+          kubectl -n berth-service rollout status deployment/redis --timeout=120s
+          scripts/deploy.sh berth-service:ci
+      - name: Appel du service
+        run: |
+          token=$(terraform -chdir=infra/terraform output -json client_tokens | jq -r '.agent')
+          kubectl -n berth-service port-forward service/server 50051:50051 &
+          sleep 4
+          docker run --rm --network host -e BERTH_TOKEN="$token" --entrypoint /berthctl berth-service:ci berths
+      - name: Une version cassée est retirée automatiquement
+        run: |
+          if scripts/deploy.sh berth-service:inexistante; then
+            echo "Le script aurait dû échouer." && exit 1
+          fi
+          image=$(kubectl -n berth-service get deployment/server -o jsonpath='{.spec.template.spec.containers[0].image}')
+          test "$image" = berth-service:ci
+          kubectl -n berth-service rollout status deployment/server --timeout=60s
+      - if: failure()
+        run: |
+          kubectl -n berth-service get all,events
+          kubectl -n berth-service describe pods | tail -80
+          kubectl -n berth-service logs deployment/server --tail 40

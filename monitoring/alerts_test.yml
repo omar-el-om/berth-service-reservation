@@ -1,0 +1,26 @@
+# promtool test rules monitoring/alerts_test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'berth_request_duration_seconds_count{method="Reserve",code="OK"}'
+        values: "0+90x30"
+      - series: 'berth_request_duration_seconds_count{method="Reserve",code="Internal"}'
+        values: "0+10x30"
+      - series: 'up{job="berth-service",instance="a"}'
+        values: "1x10 0x20"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ServiceAbsent
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: ServiceAbsent
+        exp_alerts:
+          - exp_labels: { severity: critical, job: berth-service, instance: a }
+            exp_annotations: { summary: "Une instance ne répond plus depuis 1 minute" }
+      - eval_time: 20m
+        alertname: TropErreurs
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations: { summary: "Plus de 1 % des appels échouent" }

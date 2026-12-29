@@ -1,0 +1,55 @@
+name: berth-service
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: berth
+      POSTGRES_DB: berth
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copie .env.example vers .env}
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U berth"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --save "" --maxmemory 128mb --maxmemory-policy volatile-ttl
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+  server:
+    build: .
+    environment:
+      DATABASE_URL: postgres://berth:${POSTGRES_PASSWORD}@postgres:5432/berth
+      REDIS_ADDR: redis:6379
+      API_TOKENS: ${API_TOKENS:?Copie .env.example vers .env}
+      GRPC_REFLECTION: "true"
+      CACHE_ENABLED: ${CACHE_ENABLED:-true}
+      RATE_PER_SECOND: ${RATE_PER_SECOND:-200}
+    ports: ["127.0.0.1:50051:50051", "127.0.0.1:9090:9090"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes: ["./monitoring:/etc/prometheus:ro"]
+    ports: ["127.0.0.1:9091:9090"]
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?Copie .env.example vers .env}
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["127.0.0.1:3000:3000"]
+
+volumes:
+  pgdata:

@@ -1,0 +1,105 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: server
+spec:
+  # Pas de nombre fixe ici : le HorizontalPodAutoscaler le décide (3 à 10).
+  revisionHistoryLimit: 5
+  strategy:
+    # Une nouvelle instance doit être prête avant d'en arrêter une ancienne.
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  # Si le déploiement n'avance pas en 2 minutes, scripts/deploy.sh revient en arrière.
+  progressDeadlineSeconds: 120
+  selector:
+    matchLabels: { app: server }
+  template:
+    metadata:
+      labels: { app: server }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 40
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app: server }
+      containers:
+        - name: server
+          image: berth-service
+          ports:
+            - { name: grpc, containerPort: 50051 }
+            - { name: http, containerPort: 9090 }
+          env:
+            - { name: REDIS_ADDR, value: "redis:6379" }
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: berth-service, key: postgres-password }
+            - name: DATABASE_URL
+              value: postgres://berth:$(POSTGRES_PASSWORD)@postgres:5432/berth
+            - name: API_TOKENS
+              valueFrom:
+                secretKeyRef: { name: berth-service, key: api-tokens }
+          startupProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /livez, port: http }
+            periodSeconds: 10
+          lifecycle:
+            # Laisse le temps au réseau de ne plus envoyer de trafic ici.
+            preStop:
+              sleep: { seconds: 5 }
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+            seccompProfile: { type: RuntimeDefault }
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { memory: 256Mi }
+---
+# Sans adresse IP unique : les clients gRPC voient chaque instance et répartissent
+# eux-mêmes leurs appels. Avec une seule adresse, une connexion HTTP/2 resterait
+# collée à une seule instance.
+apiVersion: v1
+kind: Service
+metadata:
+  name: server
+spec:
+  clusterIP: None
+  selector: { app: server }
+  ports:
+    - { name: grpc, port: 50051 }
+    - { name: http, port: 9090 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: server
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: { app: server }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: server
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: server }
+  minReplicas: 3
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }

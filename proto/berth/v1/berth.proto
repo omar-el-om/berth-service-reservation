@@ -1,0 +1,105 @@
+syntax = "proto3";
+
+package berth.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/omar-el-om/berth-service-reservation/gen/berth/v1;berthv1";
+
+// Attribue les quais d'un port aux navires, sans jamais en réserver un deux fois.
+service BerthService {
+  // Quais assez longs et assez profonds pour un navire.
+  rpc ListBerths(ListBerthsRequest) returns (ListBerthsResponse);
+  // Créneaux libres d'un quai sur une période.
+  rpc GetAvailability(GetAvailabilityRequest) returns (GetAvailabilityResponse);
+  // Réserve un quai précis ou, sans berth_id, le mieux adapté au navire.
+  rpc Reserve(ReserveRequest) returns (Reservation);
+  rpc GetReservation(GetReservationRequest) returns (Reservation);
+  rpc CancelReservation(CancelReservationRequest) returns (Reservation);
+  // Diffuse chaque réservation et annulation en temps réel.
+  rpc WatchReservations(WatchReservationsRequest) returns (stream ReservationEvent);
+}
+
+message Berth {
+  int64 id = 1;
+  string name = 2;
+  // Dimensions en centimètres : pas d'erreur d'arrondi.
+  int32 length_cm = 3;
+  int32 depth_cm = 4;
+}
+
+message Ship {
+  // Numéro OMI : 7 chiffres, le dernier est une clé de contrôle.
+  string imo = 1;
+  string name = 2;
+  int32 length_cm = 3;
+  int32 draft_cm = 4;
+}
+
+// Période [start, end[ : la fin n'est pas incluse, deux créneaux peuvent se suivre.
+message Slot {
+  google.protobuf.Timestamp start = 1;
+  google.protobuf.Timestamp end = 2;
+}
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_CONFIRMED = 1;
+  STATUS_CANCELLED = 2;
+}
+
+message Reservation {
+  string id = 1;
+  int64 berth_id = 2;
+  Ship ship = 3;
+  Slot slot = 4;
+  Status status = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+message ListBerthsRequest {
+  int32 min_length_cm = 1;
+  int32 min_depth_cm = 2;
+}
+
+message ListBerthsResponse {
+  repeated Berth berths = 1;
+}
+
+message GetAvailabilityRequest {
+  int64 berth_id = 1;
+  Slot window = 2;
+}
+
+message GetAvailabilityResponse {
+  repeated Slot free = 1;
+}
+
+message ReserveRequest {
+  // Identifiant choisi par le client. Renvoyer la même demande avec la même clé
+  // redonne la même réservation au lieu d'en créer une deuxième.
+  string idempotency_key = 1;
+  // 0 = le service choisit le quai.
+  int64 berth_id = 2;
+  Ship ship = 3;
+  Slot slot = 4;
+}
+
+message GetReservationRequest {
+  string id = 1;
+}
+
+message CancelReservationRequest {
+  string id = 1;
+}
+
+message WatchReservationsRequest {
+  // 0 = tous les quais.
+  int64 berth_id = 1;
+}
+
+message ReservationEvent {
+  Reservation reservation = 1;
+  // Augmente de 1 à chaque changement du quai : un trou signale un événement manqué.
+  int64 berth_version = 2;
+}
